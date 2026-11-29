@@ -79,6 +79,17 @@ class Client:
     def config(self) -> Config:
         return self._config
 
+    @property
+    def is_connected(self) -> bool:
+        """True mientras el socket con el broker está activo.
+
+        Chequea _connection.is_closed (estado real del protocolo AMQP) en
+        lugar del flag _closed del cliente, que solo cambia cuando llamamos
+        a close(). Si connect_robust está reintentando tras una caída del
+        broker, _connection.is_closed es True y este método devuelve False.
+        """
+        return not self._closed and not self._connection.is_closed
+
     async def publish(self, event: Envelope) -> None:
         """Manda un evento al exchange usando su eventType como routing key.
 

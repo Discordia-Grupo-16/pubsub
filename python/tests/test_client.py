@@ -81,6 +81,7 @@ class FakeConnection:
     channels: list[FakeChannel] = field(default_factory=list)
     publisher_confirms: list[bool] = field(default_factory=list)
     closed: bool = False
+    is_closed: bool = False
 
     async def channel(self, publisher_confirms=True, **_):
         self.publisher_confirms.append(publisher_confirms)
@@ -90,6 +91,7 @@ class FakeConnection:
 
     async def close(self):
         self.closed = True
+        self.is_closed = True
 
 
 def fake_factory(connection: FakeConnection):
@@ -180,6 +182,29 @@ async def test_close_is_idempotent():
 
     await client.close()
     await client.close()
+
+
+async def test_is_connected_when_open():
+    client, _ = await a_client()
+
+    assert client.is_connected
+
+
+async def test_is_connected_false_after_close():
+    client, _ = await a_client()
+    await client.close()
+
+    assert not client.is_connected
+
+
+async def test_is_connected_false_when_broker_drops():
+    # Simula que el broker se cae sin que nosotros llamemos a close().
+    # El flag _closed del cliente queda en False, pero _connection.is_closed
+    # pasa a True — es el caso que el chequeo original con _closed no detectaba.
+    client, connection = await a_client()
+    connection.is_closed = True
+
+    assert not client.is_connected
 
 
 async def test_client_works_as_a_context_manager():
