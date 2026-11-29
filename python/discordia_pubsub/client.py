@@ -81,14 +81,14 @@ class Client:
 
     @property
     def is_connected(self) -> bool:
-        """True mientras el socket con el broker está activo.
+        """True mientras la conexión con el broker está activa.
 
-        Chequea _connection.is_closed (estado real del protocolo AMQP) en
-        lugar del flag _closed del cliente, que solo cambia cuando llamamos
-        a close(). Si connect_robust está reintentando tras una caída del
-        broker, _connection.is_closed es True y este método devuelve False.
+        Usa connection.connected, el asyncio.Event que aio-pika mantiene:
+        lo hace clear() en _on_connection_close y set() en _on_connected.
+        Es la señal correcta con connect_robust: is_closed solo pasa a True
+        cuando se llama a close() explícitamente, no cuando el broker se cae.
         """
-        return not self._closed and not self._connection.is_closed
+        return not self._closed and self._connection.connected.is_set()
 
     async def publish(self, event: Envelope) -> None:
         """Manda un evento al exchange usando su eventType como routing key.

@@ -81,7 +81,7 @@ class FakeConnection:
     channels: list[FakeChannel] = field(default_factory=list)
     publisher_confirms: list[bool] = field(default_factory=list)
     closed: bool = False
-    is_closed: bool = False
+    connected: asyncio.Event = field(default_factory=asyncio.Event)
 
     async def channel(self, publisher_confirms=True, **_):
         self.publisher_confirms.append(publisher_confirms)
@@ -91,13 +91,14 @@ class FakeConnection:
 
     async def close(self):
         self.closed = True
-        self.is_closed = True
+        self.connected.clear()
 
 
 def fake_factory(connection: FakeConnection):
     async def factory(url, client_properties=None, **_):
         connection.url = url
         connection.client_properties = client_properties or {}
+        connection.connected.set()
         return connection
 
     return factory
@@ -199,10 +200,10 @@ async def test_is_connected_false_after_close():
 
 async def test_is_connected_false_when_broker_drops():
     # Simula que el broker se cae sin que nosotros llamemos a close().
-    # El flag _closed del cliente queda en False, pero _connection.is_closed
-    # pasa a True — es el caso que el chequeo original con _closed no detectaba.
+    # aio-pika hace connected.clear() en _on_connection_close; mientras
+    # reconecta, _closed del cliente sigue en False pero connected no está set.
     client, connection = await a_client()
-    connection.is_closed = True
+    connection.connected.clear()
 
     assert not client.is_connected
 
