@@ -79,6 +79,17 @@ class Client:
     def config(self) -> Config:
         return self._config
 
+    @property
+    def is_connected(self) -> bool:
+        """True mientras la conexión con el broker está activa.
+
+        Usa connection.connected, el asyncio.Event que aio-pika mantiene:
+        lo hace clear() en _on_connection_close y set() en _on_connected.
+        Es la señal correcta con connect_robust: is_closed solo pasa a True
+        cuando se llama a close() explícitamente, no cuando el broker se cae.
+        """
+        return not self._closed and self._connection.connected.is_set()
+
     async def publish(self, event: Envelope) -> None:
         """Manda un evento al exchange usando su eventType como routing key.
 
