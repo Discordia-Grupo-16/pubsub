@@ -3,6 +3,11 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import pytest
+from opentelemetry import trace
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from opentelemetry.trace import SpanKind
 
 from discordia_pubsub import (
     Client,
@@ -17,6 +22,16 @@ from discordia_pubsub import (
     shared_queue,
 )
 from discordia_pubsub.topology import InvalidSubscriptionError
+
+
+@pytest.fixture(scope="module", autouse=True)
+def span_exporter():
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    trace.set_tracer_provider(provider)
+    yield exporter
+    provider.shutdown()
 
 
 def a_config(**overrides) -> Config:
@@ -105,6 +120,7 @@ def fake_factory(connection: FakeConnection):
 class FakeMessage:
     body: bytes
     message_id: str = "m1"
+    headers: dict[str, Any] | None = None
     acked: bool = False
     nacked: list[bool] = field(default_factory=list)
 
@@ -155,6 +171,24 @@ async def test_publish_carries_the_envelope_identifiers_in_the_properties():
     assert message.app_id == "community"
     assert message.content_type == "application/json"
     assert Envelope.from_json(message.body) == event
+
+
+async def test_publish_starts_producer_span_and_injects_its_traceparent(span_exporter):
+    client, connection = await a_client()
+    event = an_event()
+    span_exporter.clear()
+    with trace.get_tracer("test").start_as_current_span("upstream") as upstream:
+        await client.publish(event)
+
+    message = connection.channels[0].exchanges[0].published[0][0]
+    producer = next(span for span in span_exporter.get_finished_spans() if span.kind is SpanKind.PRODUCER)
+    assert message.headers["traceparent"] == (
+        f"00-{producer.context.trace_id:032x}-{producer.context.span_id:016x}-"
+        f"{int(producer.context.trace_flags):02x}"
+    )
+    assert message.correlation_id == event.correlation_id
+    assert producer.parent.span_id == upstream.get_span_context().span_id
+    assert producer.attributes == {"eventType": event.event_type, "correlationId": event.correlation_id}
 
 
 async def test_publish_validates_before_touching_the_broker():
@@ -256,6 +290,66 @@ async def test_a_processed_event_is_acked():
     assert message.acked
     assert message.nacked == []
     assert len(seen) == 1
+
+
+async def test_consumer_span_uses_extracted_parent_and_stays_active_for_retries(span_exporter):
+    client, _ = await a_client(a_config(max_retries=1, retry_initial_delay=0.0001, retry_max_delay=0.0001))
+    span_exporter.clear()
+    event = an_event()
+    observed = []
+    callback = await callback_for(
+        client,
+        lambda _event: _observe_trace_then_fail_once(observed),
+    )
+    message = FakeMessage(
+        body=event.to_json(),
+        headers={"traceparent": "00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01"},
+    )
+
+    await callback(message)
+
+    assert len(observed) == 2
+    assert all(trace_id == 0xAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA for trace_id, _ in observed)
+    assert trace.get_current_span().get_span_context().is_valid is False
+    assert message.acked
+    consumer = next(span for span in span_exporter.get_finished_spans() if span.kind is SpanKind.CONSUMER)
+    assert consumer.parent.span_id == 0xBBBBBBBBBBBBBBBB
+    assert consumer.context.trace_id == 0xAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+    assert all(span_id == consumer.context.span_id for _, span_id in observed)
+    assert consumer.attributes == {
+        "eventType": event.event_type,
+        "correlationId": event.correlation_id,
+    }
+
+
+async def _observe_trace_then_fail_once(observed):
+    span_context = trace.get_current_span().get_span_context()
+    observed.append((span_context.trace_id, span_context.span_id))
+    if len(observed) == 1:
+        raise RuntimeError("retry")
+
+
+async def test_legacy_message_without_trace_headers_starts_a_root_consumer_span(span_exporter):
+    client, _ = await a_client()
+    span_exporter.clear()
+    observed = []
+    callback = await callback_for(
+        client,
+        lambda _event: _capture_trace_context(observed),
+    )
+
+    await callback(FakeMessage(body=an_event().to_json()))
+
+    assert len(observed) == 1
+    assert observed[0][0] != 0
+    consumer = next(span for span in span_exporter.get_finished_spans() if span.kind is SpanKind.CONSUMER)
+    assert consumer.parent is None
+    assert observed[0][1] == consumer.context.span_id
+
+
+async def _capture_trace_context(observed):
+    span_context = trace.get_current_span().get_span_context()
+    observed.append((span_context.trace_id, span_context.span_id))
 
 
 async def test_a_permanent_failure_is_dead_lettered():

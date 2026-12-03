@@ -7,16 +7,20 @@ import logging
 from typing import Any, Awaitable, Callable
 
 import aio_pika
+from opentelemetry import trace
+from opentelemetry.trace import SpanKind
 
 from discordia_pubsub.config import Config, load_config
 from discordia_pubsub.envelope import Envelope, InvalidEnvelopeError
 from discordia_pubsub.errors import ClosedError, is_permanent
 from discordia_pubsub.retry import Handler, RetryPolicy, run_with_retries
+from discordia_pubsub.trace_context import extract_trace_context, inject_trace_context
 from discordia_pubsub.topology import Subscription, declare_exchanges, declare_subscription
 
 ConnectionFactory = Callable[..., Awaitable[Any]]
 
 _logger = logging.getLogger("discordia_pubsub")
+_tracer = trace.get_tracer("discordia_pubsub.client")
 
 
 class Client:
@@ -89,23 +93,31 @@ class Client:
         if self._closed:
             raise ClosedError("pubsub client is closed")
 
-        message = aio_pika.Message(
-            body=event.to_json(),
-            message_id=event.event_id,
-            correlation_id=event.correlation_id,
-            type=event.event_type,
-            app_id=event.producer,
-            timestamp=event.occurred_at,
-            content_type="application/json",
-            delivery_mode=aio_pika.DeliveryMode.PERSISTENT,
-        )
+        with _tracer.start_as_current_span(
+            "pubsub publish",
+            kind=SpanKind.PRODUCER,
+            attributes={"eventType": event.event_type, "correlationId": event.correlation_id},
+        ):
+            headers: dict[str, Any] = {}
+            inject_trace_context(headers)
+            message = aio_pika.Message(
+                body=event.to_json(),
+                message_id=event.event_id,
+                correlation_id=event.correlation_id,
+                type=event.event_type,
+                app_id=event.producer,
+                timestamp=event.occurred_at,
+                content_type="application/json",
+                delivery_mode=aio_pika.DeliveryMode.PERSISTENT,
+                headers=headers,
+            )
 
-        await self._exchange.publish(
-            message,
-            routing_key=event.routing_key,
-            mandatory=False,
-            timeout=self._config.publish_timeout,
-        )
+            await self._exchange.publish(
+                message,
+                routing_key=event.routing_key,
+                mandatory=False,
+                timeout=self._config.publish_timeout,
+            )
 
         self._logger.debug(
             "event published",
@@ -167,26 +179,33 @@ class Client:
                 await message.nack(requeue=False)
                 return
 
-            try:
-                await run_with_retries(handler, event, self._policy)
-            except asyncio.CancelledError:
-                # Nunca se llegó a procesar: vuelve a la cola para que lo tome
-                # otra instancia o esta misma después de reiniciar.
-                await message.nack(requeue=True)
-                raise
-            except Exception as exc:
-                self._logger.error(
-                    "event dead-lettered",
-                    extra={
-                        "eventType": event.event_type,
-                        "eventId": event.event_id,
-                        "correlationId": event.correlation_id,
-                        "permanent": is_permanent(exc),
-                        "error": str(exc),
-                    },
-                )
-                await message.nack(requeue=False)
-                return
+            parent_context = extract_trace_context(getattr(message, "headers", None))
+            with _tracer.start_as_current_span(
+                "pubsub consume",
+                context=parent_context,
+                kind=SpanKind.CONSUMER,
+                attributes={"eventType": event.event_type, "correlationId": event.correlation_id},
+            ):
+                try:
+                    await run_with_retries(handler, event, self._policy)
+                except asyncio.CancelledError:
+                    # Nunca se llegó a procesar: vuelve a la cola para que lo tome
+                    # otra instancia o esta misma después de reiniciar.
+                    await message.nack(requeue=True)
+                    raise
+                except Exception as exc:
+                    self._logger.error(
+                        "event dead-lettered",
+                        extra={
+                            "eventType": event.event_type,
+                            "eventId": event.event_id,
+                            "correlationId": event.correlation_id,
+                            "permanent": is_permanent(exc),
+                            "error": str(exc),
+                        },
+                    )
+                    await message.nack(requeue=False)
+                    return
 
             await message.ack()
 
