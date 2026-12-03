@@ -8,6 +8,10 @@ import (
 
 	"github.com/google/uuid"
 	amqp "github.com/rabbitmq/amqp091-go"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // Handler procesa un evento recibido del bus.
@@ -188,17 +192,39 @@ func (c *Client) subscriptionContext(parent context.Context) (context.Context, c
 // handleDelivery decodifica el mensaje, se lo pasa al handler con su ciclo
 // de reintentos y resuelve el ack según el resultado.
 func (c *Client) handleDelivery(ctx context.Context, sub *subscription, queue string, delivery amqp.Delivery) {
+	ctx = extractTraceContext(ctx, delivery.Headers)
+	ctx, span := otel.Tracer("github.com/Discordia-Grupo-16/pubsub").Start(
+		ctx,
+		"process",
+		trace.WithSpanKind(trace.SpanKindConsumer),
+		trace.WithAttributes(
+			attribute.String("messaging.system", "rabbitmq"),
+			attribute.String("messaging.destination.name", queue),
+			attribute.String("messaging.operation.type", "process"),
+		),
+	)
+	defer span.End()
+
 	var event Envelope
 	if err := json.Unmarshal(delivery.Body, &event); err != nil {
+		span.SetStatus(codes.Error, "invalid envelope")
 		c.deadLetter(queue, delivery, "message is not a valid envelope", err)
 		return
 	}
 	if err := event.Validate(); err != nil {
+		span.SetStatus(codes.Error, "invalid envelope")
 		c.deadLetter(queue, delivery, "envelope does not meet the contract", err)
 		return
 	}
+	span.SetAttributes(
+		attribute.String("correlation.id", event.CorrelationID),
+		attribute.String("event.type", event.EventType),
+	)
 
 	err := runWithRetries(ctx, newRetryPolicy(c.cfg), sub.handler, event)
+	if err != nil {
+		span.SetStatus(codes.Error, "message processing failed")
+	}
 
 	switch decideAck(err) {
 	case ackEvent:

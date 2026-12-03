@@ -11,6 +11,7 @@ import (
 	amqp "github.com/rabbitmq/amqp091-go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/trace"
 )
 
 func TestConnect_RejectsInvalidConfig(t *testing.T) {
@@ -81,7 +82,16 @@ func TestPublishing_CarriesTheEnvelopeIdentifiersInTheProperties(t *testing.T) {
 	body, err := json.Marshal(event)
 	require.NoError(t, err)
 
-	message := publishing(event, body)
+	var traceID trace.TraceID
+	traceID[15] = 1
+	var spanID trace.SpanID
+	spanID[7] = 1
+	ctx := trace.ContextWithSpanContext(context.Background(), trace.NewSpanContext(trace.SpanContextConfig{
+		TraceID:    traceID,
+		SpanID:     spanID,
+		TraceFlags: trace.FlagsSampled,
+	}))
+	message := publishing(ctx, event, body)
 
 	assert.Equal(t, event.EventID, message.MessageId)
 	assert.Equal(t, event.CorrelationID, message.CorrelationId)
@@ -91,6 +101,7 @@ func TestPublishing_CarriesTheEnvelopeIdentifiersInTheProperties(t *testing.T) {
 	assert.Equal(t, "application/json", message.ContentType)
 	assert.Equal(t, uint8(amqp.Persistent), message.DeliveryMode)
 	assert.Equal(t, body, message.Body)
+	assert.Equal(t, "00-"+traceID.String()+"-"+spanID.String()+"-01", message.Headers["traceparent"])
 }
 
 // discardHandler evita ensuciar la salida de los tests. No se usa

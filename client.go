@@ -9,6 +9,10 @@ import (
 	"sync"
 
 	amqp "github.com/rabbitmq/amqp091-go"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // ErrClosed indica que el cliente ya se cerró y no acepta más operaciones.
@@ -130,7 +134,7 @@ func (c *Client) connect(ctx context.Context) error {
 //
 // No usa el flag mandatory: que todavía no haya ningún consumer atado a ese
 // evento es normal en pub/sub y no es un error del publicador.
-func (c *Client) Publish(ctx context.Context, event Envelope) error {
+func (c *Client) Publish(ctx context.Context, event Envelope) (publishErr error) {
 	if err := event.Validate(); err != nil {
 		return err
 	}
@@ -139,6 +143,27 @@ func (c *Client) Publish(ctx context.Context, event Envelope) error {
 	if err != nil {
 		return fmt.Errorf("marshal event %s: %w", event.EventType, err)
 	}
+
+	ctx, span := otel.Tracer("github.com/Discordia-Grupo-16/pubsub").Start(
+		ctx,
+		"publish",
+		trace.WithSpanKind(trace.SpanKindProducer),
+		trace.WithAttributes(
+			attribute.String("messaging.system", "rabbitmq"),
+			attribute.String("messaging.destination.name", c.cfg.Exchange),
+			attribute.String("messaging.operation.type", "publish"),
+		),
+	)
+	span.SetAttributes(
+		attribute.String("correlation.id", event.CorrelationID),
+		attribute.String("event.type", event.EventType),
+	)
+	defer func() {
+		if publishErr != nil {
+			span.SetStatus(codes.Error, "publish failed")
+		}
+		span.End()
+	}()
 
 	ctx, cancel := context.WithTimeout(ctx, c.cfg.PublishTimeout)
 	defer cancel()
@@ -152,7 +177,7 @@ func (c *Client) Publish(ctx context.Context, event Envelope) error {
 	// publishes de todo el proceso se serializarían con la latencia del
 	// broker.
 	confirmation, err := c.publishCh.PublishWithDeferredConfirmWithContext(
-		ctx, c.cfg.Exchange, event.RoutingKey(), false, false, publishing(event, body),
+		ctx, c.cfg.Exchange, event.RoutingKey(), false, false, publishing(ctx, event, body),
 	)
 	c.mu.Unlock()
 
@@ -179,7 +204,7 @@ func (c *Client) Publish(ctx context.Context, event Envelope) error {
 // publishing arma el mensaje AMQP. Los identificadores del sobre se repiten
 // en las propiedades del mensaje para que se vean en la management UI sin
 // tener que abrir el body.
-func publishing(event Envelope, body []byte) amqp.Publishing {
+func publishing(ctx context.Context, event Envelope, body []byte) amqp.Publishing {
 	return amqp.Publishing{
 		MessageId:     event.EventID,
 		CorrelationId: event.CorrelationID,
@@ -188,6 +213,7 @@ func publishing(event Envelope, body []byte) amqp.Publishing {
 		Timestamp:     event.OccurredAt,
 		ContentType:   "application/json",
 		DeliveryMode:  amqp.Persistent,
+		Headers:       injectTraceContext(ctx),
 		Body:          body,
 	}
 }
