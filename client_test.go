@@ -65,6 +65,27 @@ func TestPublish_OnClosedClient(t *testing.T) {
 	assert.ErrorIs(t, err, ErrClosed)
 }
 
+func TestReady_OnUninitializedClient(t *testing.T) {
+	client := &Client{}
+
+	assert.ErrorIs(t, client.Ready(context.Background()), ErrNotReady)
+}
+
+func TestReady_OnClosedClient(t *testing.T) {
+	client := &Client{shutdown: make(chan struct{})}
+	require.NoError(t, client.Close())
+
+	assert.ErrorIs(t, client.Ready(context.Background()), ErrClosed)
+}
+
+func TestReady_RespectsCanceledContext(t *testing.T) {
+	client := &Client{}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	assert.ErrorIs(t, client.Ready(ctx), context.Canceled)
+}
+
 func TestClose_IsIdempotent(t *testing.T) {
 	client := &Client{cfg: testConfig(), logger: slog.New(discardHandler()), shutdown: make(chan struct{})}
 

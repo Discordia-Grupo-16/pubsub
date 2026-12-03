@@ -201,6 +201,24 @@ func (c *Client) Publish(ctx context.Context, event Envelope) (publishErr error)
 	return nil
 }
 
+// Ready reports whether the client can currently communicate with the broker.
+func (c *Client) Ready(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.closed {
+		return ErrClosed
+	}
+	if c.conn == nil || c.publishCh == nil || c.conn.IsClosed() || c.publishCh.IsClosed() {
+		return ErrNotReady
+	}
+	return nil
+}
+
 // publishing arma el mensaje AMQP. Los identificadores del sobre se repiten
 // en las propiedades del mensaje para que se vean en la management UI sin
 // tener que abrir el body.

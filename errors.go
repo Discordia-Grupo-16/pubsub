@@ -12,6 +12,10 @@ import (
 // siguientes y solo bloquea la cola.
 var ErrPermanent = errors.New("permanent failure")
 
+// ErrNotReady indicates that the client is connected but its broker
+// connection or publish channel is not usable.
+var ErrNotReady = errors.New("pubsub client is not ready")
+
 // Permanent envuelve un error para que el consumer lo mande directo a la
 // dead-letter queue, sin reintentos. Devuelve nil si err es nil, para poder
 // escribir `return pubsub.Permanent(validate(x))` sin ramificar.
